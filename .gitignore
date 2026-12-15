@@ -1,0 +1,12 @@
+/.venv/
+/.build-windows/
+/release/
+/logs/
+/config.json
+__pycache__/
+.pytest_cache/
+*.dem
+*.wav
+*.mp3
+*.flac
+*.teamvoice.json

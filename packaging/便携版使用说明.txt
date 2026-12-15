@@ -1,0 +1,9 @@
+CS2 TeamVoice Sync · Windows x64 便携测试版
+
+1. 把整个 ZIP 解压到可写文件夹，双击 TeamVoice Sync.exe。_internal 文件夹需要与 EXE 放在一起。
+2. 用自己的同场 .dem 和 WAV、MP3 或 FLAC 录音。在「项目」页选择两个文件，也可以打开已有的 .teamvoice.json 项目。
+3. 用离线启动项 -netconport 2121 -insecure 启动 CS2。勾选「确认当前 CS2 用于离线 Demo」，点「连接 CS2」，再点「在 CS2 打开 Demo」。
+4. 在「校准」页用同一个事件对应 Demo Tick 和录音时间码，添加锚点，然后在「项目」页保存。回「复盘」页播放。
+5. 全屏观看时，可在 CS2 使用「全屏窗口模式」。默认 Ctrl+Alt+T 可显示或最小化窄栏，快捷键可在「项目」页修改。
+
+日志保存在 EXE 旁的 logs/gui 文件夹，窗口底部的「日志」按钮可以打开。复盘结束后，断开工具并退出此次离线 CS2。

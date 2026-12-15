@@ -1,0 +1,8 @@
+{
+  "port": 2121,
+  "source": "demo_info",
+  "interval": 0.5,
+  "response_timeout": 1.5,
+  "stall_seconds": 0.8,
+  "tick_rate_hint": null
+}
