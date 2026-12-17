@@ -2,25 +2,29 @@
 
 from bisect import bisect_right
 from dataclasses import replace
+from hashlib import sha256
+from os.path import normcase
 from pathlib import Path, PureWindowsPath
 from queue import Full
 import re
 
 from PySide6.QtCore import QEvent, QSettings, QSignalBlocker, Qt, QTimer, QUrl, Signal, Slot
-from PySide6.QtGui import QDesktopServices, QKeySequence
+from PySide6.QtGui import QDesktopServices, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QFrame, QHBoxLayout, QInputDialog, QLineEdit, QMainWindow,
-    QMessageBox, QScrollArea, QSizeGrip, QTabWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QMessageBox, QScrollArea, QSizeGrip, QSizePolicy, QTabWidget, QTableWidgetItem, QVBoxLayout, QWidget,
 )
 
-from src.connection.netcon import DEMO_DISPLAY_ON_VALUES, validate_command
+from src.connection.netcon import DEMO_DISPLAY_ON_VALUES, FLASH_OPACITY_MIN, FLASH_OPACITY_SETTING, validate_command
 from src.demo.rounds import is_source2_demo
-from src.sync.project import MAX_TICK, Project, demo_name, local_audio
+from src.sync.project import MAX_TICK, Project, demo_name, local_audio, valid_tick
 from src.sync.timeline import Anchor, validate_anchors
+from src.ui.audio_preview import AudioPreviewThread, PreviewSnapshot
 from src.ui.foreground import ReviewFocus, review_focus, set_review_topmost
 from src.ui.hotkey import WindowHotkey
 from src.ui.panels import (
-    AnchorDialog, CalibrationPage, GapDialog, ProjectPage, ReplayPage, TickRateDialog, WindowControl, button, label, row,
+    AnchorDialog, CalibrationPage, GapDialog, ProjectPage, ReplayPage, TickRateDialog, WindowControl,
+    button, label, row, set_tone,
 )
 from src.ui.round_index import RoundIndex
 from src.ui.worker import SessionThread, Snapshot
@@ -28,6 +32,8 @@ from src.ui.worker import SessionThread, Snapshot
 DEFAULT_PROJECT = Path.cwd() / "review.teamvoice.json"
 RESTORE_SHORTCUT_SETTING = "window/restoreShortcut"
 DEFAULT_RESTORE_SHORTCUT = "Ctrl+Alt+T"
+FLASH_OPACITY_MIN_PERCENT = round(FLASH_OPACITY_MIN * 100)
+APP_ICON = Path(__file__).resolve().parents[2] / "assets" / "icon-headset-crosshair.svg"
 SYNC_LABELS = {
     "waiting": "等待 Demo", "waiting_for_demo": "等待 Demo", "loading": "正在加载 Demo",
     "loading_candidate": "正在加载 Demo", "waiting_for_motion": "等待播放",
@@ -57,6 +63,17 @@ def demo_command(name):
     if path.is_absolute():
         return validate_command(f'playdemo "{path.as_posix()}"')
     return validate_command(f"playdemo {path.as_posix()}")
+
+
+def anchors_with(remaining, updated):
+    if any(mark.tick == updated.tick for mark in remaining):
+        raise ValueError("该 Tick 已有锚点，请在表中编辑。")
+    result = tuple(sorted((*remaining, updated), key=lambda mark: mark.tick))
+    try:
+        validate_anchors(result)
+    except ValueError as error:
+        raise ValueError("同一分段内，Tick 越大，录音位置也应越晚。请检查录音秒数。") from error
+    return result
 
 
 class ReviewHeader(QFrame):
@@ -130,6 +147,7 @@ class ReviewResizeGrip(QSizeGrip):
 
 class ReviewWindow(QMainWindow):
     worker_class = SessionThread
+    preview_class = AudioPreviewThread
 
     def __init__(self, *, initial_path=None, vlc_dir=None, logs=Path("logs/gui"), offline=False, settings=None):
         super().__init__()
@@ -149,6 +167,14 @@ class ReviewWindow(QMainWindow):
         self.stopping = False
         self.closing = False
         self.snapshot = Snapshot()
+        self.resume_tick = None
+        self.observed_tick = None
+        self.last_saved_review_tick = None
+        self.pending_resume_tick = None
+        self.flash_pending = False
+        self.preview_worker = None
+        self.preview_snapshot = PreviewSnapshot()
+        self.preview_revision = 0
         self.round_index = RoundIndex(self)
         self.round_index_source = None
 
@@ -166,10 +192,11 @@ class ReviewWindow(QMainWindow):
             scroll.setWidget(widget)
             self.tabs.addTab(scroll, title)
 
-        self.title = label("未命名复盘", "title", wrap=True)
-        self.top_link = button("连接 CS2", "accent")
+        self.title = label("本地离线复盘", "muted", wrap=True)
+        self.title.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.top_link = button("● 连接 CS2", "connection")
         self.notice = label("请在「项目」页选择 Demo 和录音。", "muted", wrap=True)
-        self.show_logs = button("日志")
+        self.show_logs = button("≡  日志")
         self.notice.setMinimumHeight(21)
 
         minimize = WindowControl("minimize")
@@ -194,12 +221,23 @@ class ReviewWindow(QMainWindow):
         head_layout = QVBoxLayout(head)
         head_layout.setContentsMargins(0, 0, 0, 9)
         head_layout.setSpacing(3)
-        controls = row(label("本地离线复盘", "muted"), None, minimize, self.maximize_button, close, spacing=4)
+        controls = row(None, minimize, self.maximize_button, close, spacing=1)
         controls.setContentsMargins(13, 0, 0, 0)
         for control in (minimize, self.maximize_button, close):
             controls.setAlignment(control, Qt.AlignmentFlag.AlignTop)
         head_layout.addLayout(controls)
-        heading = row(self.title, None, self.top_link)
+        icon = QIcon(str(APP_ICON))
+        self.setWindowIcon(icon)
+        brand_icon = label()
+        brand_icon.setPixmap(icon.pixmap(34, 34))
+        brand_icon.setFixedSize(34, 34)
+        heading = row(brand_icon)
+        brand = QVBoxLayout()
+        brand.setSpacing(1)
+        brand.addWidget(label("TeamVoice", "title"))
+        brand.addWidget(self.title)
+        heading.addLayout(brand, 1)
+        heading.addWidget(self.top_link)
         heading.setContentsMargins(13, 0, 13, 0)
         head_layout.addLayout(heading)
         layout.addWidget(head)
@@ -227,6 +265,14 @@ class ReviewWindow(QMainWindow):
         self.seek_timer.setSingleShot(True)
         self.seek_timer.setInterval(100)
         self.seek_timer.timeout.connect(lambda: self._jump(self.replay.timeline.value()))
+        self.resume_timer = QTimer(self)
+        self.resume_timer.setSingleShot(True)
+        self.resume_timer.setInterval(20000)
+        self.resume_timer.timeout.connect(self._resume_timed_out)
+        self.resume_save_timer = QTimer(self)
+        self.resume_save_timer.setSingleShot(True)
+        self.resume_save_timer.setInterval(5000)
+        self.resume_save_timer.timeout.connect(self._checkpoint_review_position)
         self._wire()
         self.settings = settings if settings is not None else QSettings("TeamVoice Sync", "TeamVoice Sync")
         self.hotkey = WindowHotkey(self._toggle_window_visibility)
@@ -253,6 +299,7 @@ class ReviewWindow(QMainWindow):
         files.open_demo.clicked.connect(self._open_demo)
         self.show_logs.clicked.connect(self._open_logs)
         replay.play.clicked.connect(self._play)
+        replay.resume_review.clicked.connect(self._resume_review)
         replay.jump.clicked.connect(lambda: self._jump(replay.target.value()))
         replay.timeline.sliderPressed.connect(self.seek_timer.stop)
         replay.timeline.sliderReleased.connect(self._slider_released)
@@ -264,14 +311,27 @@ class ReviewWindow(QMainWindow):
         replay.rounds.activated.connect(self._specific_round)
         replay.speed.activated.connect(lambda index: self._command(
             f"demo_timescale {replay.speed.itemData(index):g}"))
+        for rate, control in replay.quick_speeds.items():
+            control.clicked.connect(lambda checked=False, rate=rate: self._set_quick_speed(rate))
+        replay.speed.currentIndexChanged.connect(self._refresh_quick_speeds)
         for name, toggle in replay.display_toggles.items():
             toggle.clicked.connect(lambda checked, name=name: self._set_demo_display(name, checked))
+        replay.flash_opacity.sliderMoved.connect(self._clamp_flash_position)
+        replay.flash_opacity.actionTriggered.connect(self._clamp_flash_position)
+        replay.flash_opacity.valueChanged.connect(self._set_flash_opacity)
         replay.volume.valueChanged.connect(self._volume_changed)
         replay.offset_down.clicked.connect(lambda: self._set_offset(self._offset - 25))
         replay.offset_up.clicked.connect(lambda: self._set_offset(self._offset + 25))
         cal.apply_offset.clicked.connect(lambda: self._set_offset(cal.offset.value()))
         cal.add_anchor.clicked.connect(lambda: self._anchor_dialog(None))
-        cal.preview_audio.clicked.connect(self._preview_audio)
+        cal.preview_audio.clicked.connect(self._toggle_preview)
+        cal.preview_play.clicked.connect(self._toggle_preview_play)
+        cal.preview_timeline.valueChanged.connect(self._preview_slider_changed)
+        cal.preview_timeline.sliderReleased.connect(lambda: self._seek_preview(cal.preview_timeline.value()))
+        cal.preview_back.clicked.connect(lambda: self._seek_preview(cal.preview_timeline.value() - 1000))
+        cal.preview_forward.clicked.connect(lambda: self._seek_preview(cal.preview_timeline.value() + 1000))
+        cal.preview_anchor.clicked.connect(self._anchor_from_preview)
+        self.tabs.currentChanged.connect(self._leave_calibration)
         cal.edit_anchor.clicked.connect(lambda: self._anchor_dialog(cal.anchors.currentRow()))
         cal.jump_anchor.clicked.connect(self._jump_anchor)
         cal.delete_anchor.clicked.connect(self._delete_anchor)
@@ -311,6 +371,8 @@ class ReviewWindow(QMainWindow):
             self.maximize_button.setAccessibleName(name)
             self.maximize_button.setToolTip(name)
             self.resize_grip.setVisible(not (self.isMaximized() or self.isFullScreen()))
+            if self.isMinimized():
+                self._stop_preview()
 
     def _apply_review_layer(self, fullscreen):
         if QApplication.platformName() == "windows" and self.windowHandle() is not None:
@@ -381,13 +443,58 @@ class ReviewWindow(QMainWindow):
         if name:
             self._load_project(Path(name))
 
+    def _resume_setting(self, project=None):
+        path, demo = (self.saved_path, self.demo) if project is None else (project.path, project.demo)
+        if path is None:
+            return None
+        identity = f"{normcase(str(path))}\0{str(PureWindowsPath(demo)).casefold()}"
+        return f"review/position/{sha256(identity.encode('utf-8')).hexdigest()}"
+
+    def _saved_review_tick(self, project=None):
+        key = self._resume_setting(project)
+        try:
+            tick = int(self.settings.value(key, -1)) if key is not None else None
+        except (TypeError, ValueError):
+            return None
+        return tick if valid_tick(tick) else None
+
+    def _checkpoint_review_position(self):
+        key = self._resume_setting()
+        tick = self.observed_tick
+        if key is not None and tick is not None and tick != self.last_saved_review_tick:
+            self.settings.setValue(key, tick)
+            self.settings.sync()
+            self.last_saved_review_tick = tick
+
+    def _remember_review_position(self):
+        self.resume_save_timer.stop()
+        self._checkpoint_review_position()
+        if self.saved_path is not None and self.observed_tick is not None:
+            self.resume_tick = self.observed_tick
+            self.observed_tick = None
+
     def _load_project(self, path):
         try:
-            project = Project.load(path)
+            original = Project.load(path, allow_missing_audio=True)
+            project = self._locate_missing_media(original)
+            if project is None or not self._confirm_discard():
+                return
+            relocated = project != original
+            if relocated:
+                latest = Project.load(original.path, allow_missing_audio=True)
+                if (latest.demo, latest.audio) != (original.demo, original.audio):
+                    raise ValueError("项目的素材路径已更改，请重新打开项目。")
+                project = replace(latest, demo=project.demo, audio=project.audio)
+                self._checkpoint_review_position()
+                tick = self._saved_review_tick(original)
+                if project.demo != original.demo and tick is not None:
+                    self.settings.setValue(self._resume_setting(project), tick)
+                    self.settings.sync()
+                    if self.settings.status() != QSettings.Status.NoError:
+                        raise OSError("无法保存续播位置，请重试。")
+                project.save()
         except (OSError, ValueError) as error:
             self._message(f"无法打开项目：{error}")
-            return
-        if not self._confirm_discard():
             return
         self._disconnect()
         self.project = project
@@ -395,8 +502,24 @@ class ReviewWindow(QMainWindow):
         self.demo, self.audio = project.demo, project.audio
         self.dirty = False
         self._cancel_media_refresh()
-        self._message("已载入本地项目。可在「项目」页连接 CS2。")
+        self._message("已更新素材路径并打开项目。" if relocated else "已载入本地项目。可在「项目」页连接 CS2。")
         self._read_rounds()
+
+    def _locate_missing_media(self, project):
+        demo, audio = project.demo, project.audio
+        # Game-relative Demo names are resolved by CS2 rather than by the desktop app.
+        if PureWindowsPath(demo).is_absolute() and not Path(demo).is_file():
+            demo = self._pick_media("demo", missing=Path(demo), directory=project.path.parent)
+            if demo is None:
+                return None
+        if not audio.is_file():
+            audio = self._pick_media("audio", missing=audio, directory=project.path.parent)
+            if audio is None:
+                return None
+        if PureWindowsPath(demo).is_absolute() and not Path(demo).is_file():
+            raise FileNotFoundError(f"找不到 Demo：{demo}")
+        audio = local_audio(audio)
+        return replace(project, demo=demo, audio=audio)
 
     def _new_project(self):
         if not self._confirm_discard():
@@ -420,25 +543,35 @@ class ReviewWindow(QMainWindow):
             return self._save_project()
         return answer == QMessageBox.StandardButton.Discard
 
-    def _choose_media(self, field):
+    def _pick_media(self, field, *, missing=None, directory=None):
         title, filter_text = ("选择 CS2 Demo", "CS2 Demo (*.dem)") if field == "demo" else (
             "选择本地队伍录音", "录音 (*.wav *.mp3 *.flac)")
-        name, _ = QFileDialog.getOpenFileName(self, title, "", filter_text)
+        if missing is not None:
+            filename = "Demo" if field == "demo" else "录音"
+            title = f"找不到{filename}，请重新选择同一份文件"
+            self._message(f"{title}。原路径：{missing}")
+            if missing.parent.is_dir():
+                directory = missing.parent
+        name, _ = QFileDialog.getOpenFileName(self, title, str(directory or ""), filter_text)
         if not name:
-            return
+            if missing is not None:
+                self._message("已取消重新定位。")
+            return None
         try:
             if field == "demo":
                 path = Path(name).resolve(strict=True)
                 if not path.is_file() or path.suffix.casefold() != ".dem":
                     raise ValueError("请选择本地 .dem 文件。")
                 demo_command(str(path))
-                value = str(path)
-            else:
-                value = local_audio(Path(name))
+                return str(path)
+            return local_audio(Path(name))
         except (ValueError, OSError) as error:
             self._message(f"无法使用此文件：{error}")
-            return
-        if value == getattr(self, field):
+            return None
+
+    def _choose_media(self, field):
+        value = self._pick_media(field)
+        if value is None or value == getattr(self, field):
             return
         if self.project is not None and (self.project.anchors or self.project.gaps or self._offset):
             answer = QMessageBox.question(self, "更换素材", "更换后将为新素材重新校准。是否继续？")
@@ -478,6 +611,7 @@ class ReviewWindow(QMainWindow):
             self._message("请先选择 Demo 和录音。")
             return False
         path = self.saved_path
+        first_save = path is None
         if path is None:
             name, _ = QFileDialog.getSaveFileName(self, "保存本地复盘项目", str(DEFAULT_PROJECT),
                                                  "TeamVoice 项目 (*.json)")
@@ -496,6 +630,9 @@ class ReviewWindow(QMainWindow):
         self.project = saved
         self.saved_path = path
         self.dirty = False
+        if first_save:
+            self._remember_review_position()
+        self._refresh_controls()
         self._refresh_title()
         self._message(f"已保存 {path.name}")
         return True
@@ -519,9 +656,12 @@ class ReviewWindow(QMainWindow):
             vlc_dir=self.vlc_dir, log_dir=self.logs, parent=self,
         )
         self.worker = worker
+        if self.preview_worker is not None:
+            worker.preview_active.set()
         self.snapshot = Snapshot(trying=True)
         self.stopping = False
         worker.snapshot.connect(self._receive_snapshot)
+        worker.flash_finished.connect(self._flash_finished)
         worker.notice.connect(self._message)
         worker.failure.connect(self._worker_error)
         worker.log_path.connect(self._receive_log_path)
@@ -540,6 +680,8 @@ class ReviewWindow(QMainWindow):
         self._message(text)
 
     def _disconnect(self):
+        self._remember_review_position()
+        self._clear_pending_resume()
         if self.worker is not None and not self.stopping:
             self.stopping = True
             self.seek_timer.stop()
@@ -554,7 +696,23 @@ class ReviewWindow(QMainWindow):
         if not self.stopping and self.worker is not None:
             if snapshot.tick is not None and self.notice.text().startswith("已请求打开 Demo"):
                 self._message("Demo 已打开，正在读取 Tick。")
+            if snapshot.connection != self.snapshot.connection:
+                self._remember_review_position()
+                self._clear_pending_resume()
+                self.flash_pending = False
             self.snapshot = snapshot
+            if snapshot.connection is not None and valid_tick(snapshot.tick):
+                if self.pending_resume_tick is not None:
+                    tick = self.pending_resume_tick
+                    self._clear_pending_resume()
+                    self._jump(tick)
+                else:
+                    self.observed_tick = snapshot.tick
+                    if self.saved_path is not None:
+                        if self.last_saved_review_tick is None:
+                            self._checkpoint_review_position()
+                        elif not self.resume_save_timer.isActive():
+                            self.resume_save_timer.start()
             self._refresh()
 
     @Slot(str)
@@ -571,13 +729,15 @@ class ReviewWindow(QMainWindow):
         worker = self.worker
         if worker is None:
             return
+        self._remember_review_position()
+        self._clear_pending_resume()
         self.worker = None
         self.snapshot = Snapshot()
         was_stopping = self.stopping
         self.stopping = False
         worker.deleteLater()
         self._refresh()
-        if self.closing:
+        if self.closing and self.preview_worker is None:
             self.close()
         elif was_stopping and self.notice.text() == "正在停止同步并关闭连接。":
             self._message("已断开 CS2，音频已停止。")
@@ -603,14 +763,67 @@ class ReviewWindow(QMainWindow):
         self._command(f"{name} {value}")
         self._refresh_controls()
 
+    def _show_flash_percent(self, percent):
+        self.replay.flash_value.setText(f"{percent}%")
+
+    @Slot()
+    def _clamp_flash_position(self):
+        slider = self.replay.flash_opacity
+        if slider.sliderPosition() < FLASH_OPACITY_MIN_PERCENT:
+            slider.setSliderPosition(FLASH_OPACITY_MIN_PERCENT)
+        self._show_flash_percent(slider.sliderPosition())
+
+    def _set_flash_opacity(self, percent):
+        slider = self.replay.flash_opacity
+        if not slider.isEnabled():
+            return
+        if percent < FLASH_OPACITY_MIN_PERCENT:
+            percent = FLASH_OPACITY_MIN_PERCENT
+            with QSignalBlocker(slider):
+                slider.setValue(percent)
+        self._show_flash_percent(percent)
+        current = self.snapshot.display_options[FLASH_OPACITY_SETTING]
+        if percent == round(current * 100):
+            return
+        self.flash_pending = self._command(f"{FLASH_OPACITY_SETTING} {percent / 100:g}")
+        self._refresh_controls()
+
+    @Slot()
+    def _flash_finished(self):
+        if self.sender() is self.worker:
+            self.flash_pending = False
+            self._refresh_controls()
+
     def _open_demo(self):
+        self._clear_pending_resume()
         try:
             command = demo_command(self.demo)
         except ValueError:
             self._message("此 Demo 路径无法用于控制台，请先在 CS2 中打开同一份 Demo。")
+            return False
+        if not self._command(command):
+            return False
+        self.tabs.setCurrentIndex(0)
+        return True
+
+    def _resume_review(self):
+        if not self.replay.resume_review.isEnabled() or self.resume_tick is None:
             return
-        if self._command(command):
-            self.tabs.setCurrentIndex(0)
+        if self.snapshot.tick is not None:
+            self._jump(self.resume_tick)
+        elif self.snapshot.state in {"loading", "seeking", "playback_transition"} or self._open_demo():
+            self.pending_resume_tick = self.resume_tick
+            self.resume_timer.start()
+            self._refresh_controls()
+
+    def _clear_pending_resume(self):
+        self.resume_timer.stop()
+        self.pending_resume_tick = None
+
+    def _resume_timed_out(self):
+        self._clear_pending_resume()
+        self._message("等待 Demo 超时。请确认 CS2 已打开这个项目的 Demo，再试一次。")
+        self._refresh_controls()
 
     def _play(self):
         mode = self.snapshot.mode
@@ -644,6 +857,15 @@ class ReviewWindow(QMainWindow):
             if self.snapshot.total_ticks:
                 wanted = min(self.snapshot.total_ticks, wanted)
             self._jump(wanted)
+
+    def _set_quick_speed(self, rate):
+        self.replay.speed.setCurrentIndex(self.replay.speed.findData(rate))
+        self._refresh_quick_speeds()
+        self._command(f"demo_timescale {rate:g}")
+
+    def _refresh_quick_speeds(self):
+        for rate, control in self.replay.quick_speeds.items():
+            control.setChecked(rate == self.replay.speed.currentData())
 
     def _specific_round(self, index):
         if 0 <= index < len(self._round_ticks):
@@ -756,36 +978,170 @@ class ReviewWindow(QMainWindow):
         if index is None:
             tick = self.snapshot.tick or 0
             audio = max(0, self.snapshot.target_audio or self.snapshot.player_audio or 0)
+            if self._preview_ready():
+                audio = self.preview_snapshot.position
             anchor = Anchor(tick, audio)
         else:
             anchor = current[index]
         remaining = tuple(mark for row, mark in enumerate(current) if row != index)
 
-        def prepare_anchors(updated):
-            if any(mark.tick == updated.tick for mark in remaining):
-                raise ValueError("该 Tick 已有锚点，请在表中编辑。")
-            result = tuple(sorted((*remaining, updated), key=lambda mark: mark.tick))
-            try:
-                validate_anchors(result)
-            except ValueError as error:
-                raise ValueError("同一分段内，Tick 越大，录音位置也应越晚。请检查录音秒数。") from error
-            return result
-
-        dialog = AnchorDialog(self, anchor, self.snapshot.audio_duration, prepare_anchors)
+        duration = self.snapshot.audio_duration or self.preview_snapshot.duration
+        dialog = AnchorDialog(self, anchor, duration, lambda updated: anchors_with(remaining, updated))
         if dialog.exec() != QDialog.DialogCode.Accepted:
             return
         if self._change_project(anchors=dialog.anchors):
             self._message("已更新锚点，可保存到项目。")
 
-    def _preview_audio(self):
+    def _toggle_preview(self):
+        if self.preview_worker is not None:
+            self._stop_preview()
+            return
         if self.audio is None:
             return
+        if self.worker is not None:
+            self.worker.preview_active.set()
         if self.snapshot.mode == "playing":
             self._command("demo_pause")
-        if QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.audio))):
-            self._message("已打开原始录音。找到同一事件后，把播放器时间填入锚点。")
+        position = self.snapshot.target_audio
+        if position is None:
+            position = self.snapshot.player_audio or 0.0
+        self.preview_revision = 0
+        self.preview_snapshot = PreviewSnapshot()
+        preview = self.preview_class(self.audio, vlc_dir=self.vlc_dir, volume=self.replay.volume.value(),
+                                     position=position, parent=self)
+        self.preview_worker = preview
+        preview.snapshot.connect(self._receive_preview)
+        preview.failure.connect(self._preview_error)
+        preview.finished.connect(self._preview_finished)
+        self.calibration.preview_panel.show()
+        self._refresh_preview()
+        preview.start()
+
+    @Slot(int)
+    def _leave_calibration(self, index):
+        if self.tabs.widget(index) is None or self.tabs.widget(index).widget() is not self.calibration:
+            self._stop_preview()
+
+    def _stop_preview(self):
+        if self.preview_worker is not None:
+            self.calibration.preview_panel.hide()
+            self.preview_worker.request_stop()
+            self._refresh_preview()
+
+    @Slot(object)
+    def _receive_preview(self, snapshot):
+        if self.sender() is self.preview_worker and not self.calibration.preview_panel.isHidden():
+            self.preview_snapshot = snapshot
+            self._refresh_preview()
+
+    @Slot(str)
+    def _preview_error(self, error):
+        if self.sender() is self.preview_worker:
+            self._message(f"无法试听录音：{error}")
+
+    @Slot()
+    def _preview_finished(self):
+        if self.sender() is not self.preview_worker:
+            return
+        self.preview_worker.deleteLater()
+        self.preview_worker = None
+        self.preview_snapshot = PreviewSnapshot()
+        self.calibration.preview_panel.hide()
+        if self.worker is not None:
+            self.worker.preview_active.clear()
+        self._refresh_preview()
+        if self.closing and self.worker is None:
+            self.close()
+
+    def _preview_ready(self):
+        return self.preview_snapshot.duration is not None and not self.calibration.preview_panel.isHidden()
+
+    def _submit_preview(self, action, value=None):
+        if self.preview_worker is not None and self._preview_ready():
+            self.preview_revision += 1
+            self.preview_worker.submit(action, value, self.preview_revision)
+            self._refresh_preview()
+
+    def _toggle_preview_play(self):
+        if self.calibration.preview_play.isEnabled():
+            self._submit_preview("pause" if self.preview_snapshot.playing else "play")
+
+    def _preview_slider_changed(self, milliseconds):
+        if self.calibration.preview_timeline.isSliderDown():
+            self._show_preview_time(milliseconds / 1000)
         else:
-            self._message("无法打开本机播放器，可手动打开项目中的录音文件。")
+            self._seek_preview(milliseconds)
+
+    def _seek_preview(self, milliseconds):
+        if not self._preview_ready():
+            return
+        slider = self.calibration.preview_timeline
+        milliseconds = max(0, min(slider.maximum(), milliseconds))
+        with QSignalBlocker(slider):
+            slider.setValue(milliseconds)
+        self._show_preview_time(milliseconds / 1000)
+        self._submit_preview("seek", milliseconds / 1000)
+
+    def _show_preview_time(self, position):
+        duration = self.preview_snapshot.duration
+        self.calibration.preview_time.setText(f"{clock(position, 3)} / {clock(duration, 3)}")
+
+    def _can_anchor_preview(self):
+        preview = self.preview_snapshot
+        return (self.project is not None and self._preview_ready() and not self.stopping
+                and self.snapshot.connection is not None and self.snapshot.tick is not None
+                and self.snapshot.mode == "paused"
+                and preview.revision == self.preview_revision
+                and not self.calibration.preview_timeline.isSliderDown()
+                and 0 <= preview.position < preview.duration)
+
+    def _anchor_from_preview(self):
+        if not self._can_anchor_preview():
+            return
+        preview = self.preview_snapshot
+        seconds = min(round(preview.position, 3), max(0, preview.duration - 0.001))
+        mark = Anchor(self.snapshot.tick, seconds)
+        try:
+            anchors = anchors_with(self.project.anchors, mark)
+        except ValueError as error:
+            self._message(str(error))
+            return
+        if self._change_project(anchors=anchors):
+            if preview.playing:
+                self._submit_preview("pause", seconds)
+            self._message(f"已添加 Tick {mark.tick:,} ↔ {clock(seconds, 3)}，可保存项目。")
+
+    def _refresh_preview(self):
+        cal, state = self.calibration, self.preview_snapshot
+        opened = not cal.preview_panel.isHidden()
+        cal.preview_audio.setText("关闭试听" if opened else "试听原始录音")
+        cal.preview_audio.setEnabled(self.audio is not None and (opened or self.preview_worker is None))
+        if not opened:
+            return
+        ready = self._preview_ready()
+        pending = state.revision != self.preview_revision
+        can_play = self.worker is None or self.snapshot.preview_muted
+        cal.preview_play.setText("暂停" if state.playing else "播放")
+        cal.preview_play.setEnabled(ready and not pending and can_play)
+        for control in (cal.preview_timeline, cal.preview_back, cal.preview_forward):
+            control.setEnabled(ready)
+        anchor_ready = self._can_anchor_preview()
+        cal.preview_anchor.setEnabled(anchor_ready)
+        if self.snapshot.connection is None or self.snapshot.tick is None:
+            hint = "连接 CS2 并暂停在要对齐的画面。"
+        elif state.duration is not None and state.position >= state.duration:
+            hint = "把录音进度移到结尾之前即可建锚点。"
+        else:
+            hint = "先把 Demo 暂停在要对齐的画面。"
+        cal.preview_hint.setText(hint)
+        cal.preview_hint.setVisible(ready and not anchor_ready)
+        if not ready:
+            cal.preview_time.setText("正在准备录音…")
+        elif not pending and not cal.preview_timeline.isSliderDown():
+            with QSignalBlocker(cal.preview_timeline):
+                cal.preview_timeline.setRange(0, min(MAX_TICK, round(state.duration * 1000)))
+                cal.preview_timeline.setValue(round(state.position * 1000))
+            self._show_preview_time(state.position)
 
     def _jump_anchor(self):
         index = self.calibration.anchors.currentRow()
@@ -809,6 +1165,12 @@ class ReviewWindow(QMainWindow):
             self._change_project(gaps=tuple(gap for i, gap in enumerate(self.project.gaps) if i != index))
 
     def _cancel_media_refresh(self):
+        self._stop_preview()
+        self._clear_pending_resume()
+        self.resume_save_timer.stop()
+        self.observed_tick = None
+        self.resume_tick = self._saved_review_tick()
+        self.last_saved_review_tick = self.resume_tick
         self.round_index_source = None
         self.round_index.cancel()
         self.snapshot = Snapshot()
@@ -819,12 +1181,18 @@ class ReviewWindow(QMainWindow):
         self._refresh()
 
     def _refresh_title(self):
-        self.title.setText(self.saved_path.stem.removesuffix(".teamvoice") if self.saved_path else "本地复盘")
-        self.files.file.setText(self.saved_path.name if self.saved_path else "尚未保存")
+        self.title.setText(self.saved_path.stem.removesuffix(".teamvoice") if self.saved_path else "本地离线复盘")
+        self.files.file.setText("● 有未保存更改" if self.dirty and self.saved_path else (
+            "● 已保存" if self.saved_path else "● 尚未保存"))
+        self.files.file.setToolTip(str(self.saved_path or ""))
+        set_tone(self.files.file, "ok" if self.saved_path and not self.dirty else "warn")
         self.files.demo.setText(PureWindowsPath(self.demo).name if self.demo else "尚未选择 Demo")
         self.files.demo.setToolTip(self.demo)
         self.files.audio.setText(self.audio.name if self.audio else "尚未选择录音")
         self.files.audio.setToolTip(str(self.audio) if self.audio else "")
+        for chosen, status in ((self.demo, self.files.demo_status), (self.audio, self.files.audio_status)):
+            status.setText("● 已加载" if chosen else "● 未选择")
+            set_tone(status, "ok" if chosen else "neutral")
         self.setWindowTitle("TeamVoice Sync[*]")
         self.setWindowModified(self.dirty)
 
@@ -854,23 +1222,27 @@ class ReviewWindow(QMainWindow):
                     for column, value in enumerate(values):
                         table.setItem(index, column, QTableWidgetItem(value))
         cal.gap_toggle.setText(f"录音缺失区间 · {cal.gaps.rowCount()} 段")
+        anchors = self.project.anchors if self.project else ()
+        segments = 1 + sum(anchor.new_segment for anchor in anchors[1:]) if anchors else 0
+        cal.anchor_summary.setText(f"{len(anchors)} 个锚点 · {segments} 段" if anchors else "0 个锚点")
         self._refresh_controls()
 
     def _show_position(self, tick):
         rate = self.snapshot.tick_rate
         elapsed = clock(tick / rate) if tick is not None and rate else "—"
         self.replay.clock.setText(elapsed)
-        self.calibration.demo.setText(clock(self.snapshot.tick / rate)
-                                      if self.snapshot.tick is not None and rate else "—")
-        self.replay.tick.setText(f"Tick {tick:,}" if tick is not None else "Tick —")
+        self.calibration.demo.setText(f"{self.snapshot.tick:,}" if self.snapshot.tick is not None else "—")
+        self.replay.tick.setText(f"{tick:,}" if tick is not None else "—")
 
     def _refresh(self):
         snapshot, replay, cal = self.snapshot, self.replay, self.calibration
         self._apply_review_layer(snapshot.fullscreen_review)
         link = "正在停止" if self.stopping else (
             "CS2 已连接" if snapshot.connection else "正在连接" if self.worker else "连接 CS2")
-        self.top_link.setText(link)
-        self.files.link_state.setText(link if self.worker else "未连接")
+        self.top_link.setText(f"● {link}")
+        self.files.link_state.setText(f"● {link if self.worker else '未连接'}")
+        for widget in (self.top_link, self.files.link_state):
+            set_tone(widget, "ok" if snapshot.connection else "neutral")
         self.files.connect.setText("断开连接" if self.worker else "连接 CS2")
         source_rate = self.project.tick_rate if self.project else None
         effective_rate = source_rate or snapshot.tick_rate
@@ -884,11 +1256,17 @@ class ReviewWindow(QMainWindow):
             elif snapshot.error_ms is None:
                 status = "正在对齐"
         replay.sync_status.setText(status if not self.stopping and self.worker else self.files.link_state.text())
-        cal.sync_status.setText(replay.sync_status.text())
+        cal.sync_status.setText(f"● {status if self.worker else '未连接'}")
+        set_tone(cal.sync_status, "ok" if status == "已同步" else "neutral")
+        set_tone(replay.sync_status, "ok" if status == "已同步" else "neutral")
         error = f"{snapshot.error_ms:+.0f} ms" if snapshot.error_ms is not None else "—"
-        replay.error.setText(f"同步误差 {error}")
+        replay.error.setText(f"● 同步误差 {error}")
+        level = "neutral" if snapshot.error_ms is None else ("warn" if abs(snapshot.error_ms) >= 80 else "ok")
+        set_tone(replay.error, level)
+        set_tone(cal.error, level)
         cal.error.setText(error)
         cal.audio.setText(clock(snapshot.player_audio, 3))
+        replay.recording_time.setText(cal.audio.text())
         replay.play.setText("暂停" if snapshot.mode == "playing" else "播放")
         duration = clock(snapshot.total_ticks / snapshot.tick_rate) if snapshot.total_ticks and snapshot.tick_rate else "—"
         replay.duration.setText(f"/ {duration}")
@@ -910,6 +1288,7 @@ class ReviewWindow(QMainWindow):
             nearest = min(range(replay.speed.count()), key=lambda index: abs(replay.speed.itemData(index) - snapshot.speed))
             if abs(replay.speed.itemData(nearest) - snapshot.speed) <= 0.08:
                 replay.speed.setCurrentIndex(nearest)
+        self._refresh_quick_speeds()
         self._refresh_controls()
 
     def _refresh_controls(self):
@@ -928,10 +1307,24 @@ class ReviewWindow(QMainWindow):
         files.read_rounds.setEnabled(has_project and self.round_index.process is None)
         files.edit_rate.setEnabled(has_project)
         replay.play.setEnabled(live and snapshot.mode in {"playing", "paused"})
+        has_resume = self.resume_tick is not None
+        if has_resume:
+            resume_position = f"上次 Tick {self.resume_tick:,}"
+        elif self.last_saved_review_tick is not None:
+            resume_position = f"已记录 Tick {self.last_saved_review_tick:,}"
+        elif self.saved_path is None and has_project:
+            resume_position = "保存项目后记录"
+        else:
+            resume_position = "暂无续播记录"
+        replay.resume_position.setText(resume_position)
+        replay.resume_review.setText("正在等待 Demo…" if self.pending_resume_tick is not None else "继续上次复盘")
+        replay.resume_review.setEnabled(has_resume and linked and self.pending_resume_tick is None)
         replay.jump.setEnabled(live)
         replay.target.setEnabled(live)
         replay.timeline.setEnabled(live and bool(snapshot.total_ticks))
         replay.speed.setEnabled(live)
+        for control in replay.quick_speeds.values():
+            control.setEnabled(live)
         for name, toggle in replay.display_toggles.items():
             enabled = snapshot.display_options.get(name)
             if enabled is None:
@@ -941,6 +1334,21 @@ class ReviewWindow(QMainWindow):
             toggle.setCheckState(state)
             toggle.setToolTip("等待 CS2 回报当前状态" if enabled is None else "")
             toggle.setEnabled(live)
+        if not linked:
+            self.flash_pending = False
+        opacity = snapshot.display_options.get(FLASH_OPACITY_SETTING)
+        can_set_flash = live and opacity is not None
+        replay.flash_opacity.setEnabled(can_set_flash and not self.flash_pending)
+        replay.flash_opacity.setToolTip("可调范围为 20%–100%。" if can_set_flash else "等待离线 Demo 回报闪白透明度。")
+        if not self.flash_pending and not replay.flash_opacity.isSliderDown():
+            if can_set_flash:
+                with QSignalBlocker(replay.flash_opacity):
+                    replay.flash_opacity.setValue(round(opacity * 100))
+                self._show_flash_percent(replay.flash_opacity.value())
+            else:
+                with QSignalBlocker(replay.flash_opacity):
+                    replay.flash_opacity.setValue(0)
+                replay.flash_value.setText("—")
         replay.rewind.setEnabled(live and bool(snapshot.tick_rate))
         replay.forward.setEnabled(live and bool(snapshot.tick_rate))
         current = bisect_right(self._round_ticks, snapshot.tick or 0) - 1
@@ -952,7 +1360,7 @@ class ReviewWindow(QMainWindow):
         cal.offset.setEnabled(has_project)
         cal.apply_offset.setEnabled(has_project)
         cal.add_anchor.setEnabled(has_project)
-        cal.preview_audio.setEnabled(self.audio is not None)
+        self._refresh_preview()
         cal.add_gap.setEnabled(has_project)
         has_anchor = has_project and cal.anchors.currentRow() >= 0
         cal.jump_anchor.setEnabled(live and has_anchor)
@@ -965,8 +1373,10 @@ class ReviewWindow(QMainWindow):
             event.ignore()
             return
         self.round_index.cancel()
-        if self.worker is not None:
+        self._remember_review_position()
+        if self.worker is not None or self.preview_worker is not None:
             self.closing = True
+            self._stop_preview()
             self._disconnect()
             event.ignore()
             return

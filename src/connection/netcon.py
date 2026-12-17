@@ -14,14 +14,19 @@ DEMO_DISPLAY_ON_VALUES = {
     "sv_showimpacts": 2,
     "sv_grenade_trajectory_time_spectator": 3,
 }
+FLASH_OPACITY_SETTING = "r_spectator_flashbang_opacity"
+FLASH_OPACITY_MIN = 0.2
+FLASH_OPACITY_MAX = 1.0
+DEMO_DISPLAY_SETTINGS = (*DEMO_DISPLAY_ON_VALUES, FLASH_OPACITY_SETTING)
 NO_ARGS = {"demo_info", "demo_pause", "demo_resume", "demo_togglepause",
-           "demo_timescale", "demo_marktick", "version", "snd_mute_losefocus", "cl_demo_predict"} | DEMO_DISPLAY_ON_VALUES.keys()
+           "demo_timescale", "demo_marktick", "version", "snd_mute_losefocus", "cl_demo_predict"} | set(DEMO_DISPLAY_SETTINGS)
 ARGUMENTS = {
     "demo_gototick": re.compile(r"[0-9]{1,10}"),
     "demo_timescale": re.compile(r"[0-9]{1,2}(?:\.[0-9]{1,3})?"),
     "playdemo": re.compile(r"(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.dem"),
     "snd_mute_losefocus": re.compile(r"[01]"),
     "cl_demo_predict": re.compile(r"0"),
+    FLASH_OPACITY_SETTING: re.compile(r"[01](?:\.[0-9]{1,3})?"),
     **{name: re.compile(f"0|{value}") for name, value in DEMO_DISPLAY_ON_VALUES.items()},
 }
 ABSOLUTE_DEMO = re.compile(r'playdemo "([A-Za-z]:/[^\\:*?"<>|;\x00-\x1f\x7f\u2028\u2029]+\.dem)"', re.I)
@@ -43,6 +48,8 @@ def validate_command(text):
             raise ValueError("tick must be between 0 and 2147483647")
         if name == "demo_timescale" and not 0.05 <= float(value) <= 16:
             raise ValueError("speed must be between 0.05 and 16")
+        if name == FLASH_OPACITY_SETTING and not FLASH_OPACITY_MIN <= float(value) <= FLASH_OPACITY_MAX:
+            raise ValueError("spectator flash opacity must be between 0.2 and 1")
         return command
     raise ValueError("unknown command or invalid arguments; use :help")
 

@@ -55,15 +55,15 @@ def main(argv=None):
     app.setFont(QFont("Microsoft YaHei UI", 9))
     palette = app.palette()
     for role, color in (
-        (QPalette.ColorRole.Window, "#151b22"),
-        (QPalette.ColorRole.WindowText, "#edf2f7"),
-        (QPalette.ColorRole.Base, "#101820"),
-        (QPalette.ColorRole.AlternateBase, "#17212a"),
-        (QPalette.ColorRole.Text, "#edf2f7"),
-        (QPalette.ColorRole.Button, "#1c2530"),
-        (QPalette.ColorRole.ButtonText, "#edf2f7"),
-        (QPalette.ColorRole.Highlight, "#83dcba"),
-        (QPalette.ColorRole.HighlightedText, "#102821"),
+        (QPalette.ColorRole.Window, "#10141A"),
+        (QPalette.ColorRole.WindowText, "#E8EDF4"),
+        (QPalette.ColorRole.Base, "#171C24"),
+        (QPalette.ColorRole.AlternateBase, "#1E242E"),
+        (QPalette.ColorRole.Text, "#E8EDF4"),
+        (QPalette.ColorRole.Button, "#1E242E"),
+        (QPalette.ColorRole.ButtonText, "#E8EDF4"),
+        (QPalette.ColorRole.Highlight, "#3DDC97"),
+        (QPalette.ColorRole.HighlightedText, "#0C1B14"),
     ):
         palette.setColor(role, QColor(color))
     app.setPalette(palette)

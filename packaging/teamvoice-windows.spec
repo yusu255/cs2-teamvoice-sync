@@ -12,7 +12,8 @@ vlc_files = [vlc / name for name in ("libvlc.dll", "libvlccore.dll")]
 if not all(path.is_file() for path in vlc_files) or not (vlc / "plugins").is_dir():
     raise SystemExit("Set TEAMVOICE_VLC_DIR to a VLC 3 x64 directory with libvlc.dll and plugins.")
 
-data = [(str(vlc / "plugins"), "vlc/plugins")]
+data = [(str(vlc / "plugins"), "vlc/plugins"),
+        (str(root / "assets" / "icon-headset-crosshair.svg"), "assets")]
 for name in ("COPYING.txt", "AUTHORS.txt", "THANKS.txt"):
     path = vlc / name
     if path.is_file():

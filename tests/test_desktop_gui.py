@@ -7,19 +7,20 @@ import time
 
 import pytest
 
-from src.connection.netcon import validate_command
+from src.connection.netcon import FLASH_OPACITY_SETTING, validate_command
 from src.sync.project import Project
 from src.sync.timeline import Anchor
 from test_mock_netcon import MockConsole, echo
 from test_voice_sync import FakeAudio
 
 pytest.importorskip("PySide6")
-from PySide6.QtCore import QPoint, Qt, QTimer
+from PySide6.QtCore import QPoint, QSettings, Qt, QTimer
 from PySide6.QtGui import QKeySequence
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QPushButton
+from PySide6.QtWidgets import QApplication, QDoubleSpinBox, QFileDialog, QPushButton
 
 from src.ui import foreground
+from src.ui.audio_preview import AudioPreviewThread
 from src.ui.hotkey import windows_hotkey
 from src.ui.panels import AnchorDialog, NumericStepper, TimelineSlider, offset_input, parse_recording_time
 from src.ui.window import ReviewHeader, ReviewWindow, demo_command
@@ -52,6 +53,15 @@ class DesktopAudio(FakeAudio):
 
 class FixtureThread(SessionThread):
     player_class = DesktopAudio
+
+
+class PreviewAudio(DesktopAudio):
+    pass
+
+
+class FixturePreview(AudioPreviewThread):
+    player_class = PreviewAudio
+    foreground_check = staticmethod(lambda: foreground.ReviewFocus.COMPANION)
 
 
 def wait_until(predicate, timeout=5):
@@ -87,6 +97,16 @@ def test_demo_display_commands_accept_only_the_switch_values():
         for command in (f"{setting} 4", f"{setting} {on};quit", f"{setting} {on}\nversion"):
             with pytest.raises(ValueError):
                 validate_command(command)
+
+
+def test_spectator_flash_opacity_accepts_only_the_supported_range():
+    assert validate_command(FLASH_OPACITY_SETTING) == FLASH_OPACITY_SETTING
+    for value in ("0.2", "0.61", "1", "1.000"):
+        command = f"{FLASH_OPACITY_SETTING} {value}"
+        assert validate_command(command) == command
+    for value in ("0", "0.199", "1.001", "2", "NaN", "1;quit"):
+        with pytest.raises(ValueError):
+            validate_command(f"{FLASH_OPACITY_SETTING} {value}")
 
 
 def test_global_hotkey_maps_keys_and_rejects_reserved_f12():
@@ -351,6 +371,44 @@ def test_add_anchor_keeps_existing_mark_and_validates_before_saving(qt, tmp_path
         window.close()
 
 
+def test_preview_seeks_and_saves_an_anchor_without_entering_a_timecode(qt, tmp_path):
+    audio = tmp_path / "voice.wav"
+    audio.touch()
+    project = Project(tmp_path / "review.teamvoice.json", "sample.dem", audio, 64)
+    project.save(create=True)
+    window = ReviewWindow(initial_path=project.path, logs=tmp_path / "logs", offline=True)
+    window.preview_class = FixturePreview
+    window.tabs.setCurrentIndex(2)
+    window.show()
+    cal = window.calibration
+    try:
+        cal.preview_audio.click()
+        wait_until(cal.preview_play.isEnabled)
+        assert not cal.preview_anchor.isEnabled()
+        assert window.preview_snapshot.duration == 2000
+        window.snapshot = Snapshot(connection=1, mode="paused", tick=5587)
+        window._refresh()
+        cal.preview_timeline.setValue(12345)
+        wait_until(lambda: window.preview_snapshot.position == 12.345 and cal.preview_anchor.isEnabled())
+        cal.preview_play.click()
+        wait_until(lambda: window.preview_snapshot.playing and cal.preview_anchor.isEnabled())
+        cal.preview_anchor.click()
+        wait_until(lambda: not window.preview_snapshot.playing)
+        assert window.project.anchors == (Anchor(5587, 12.345),)
+        assert cal.anchors.rowCount() == 1
+        cal.preview_anchor.click()
+        assert "已有锚点" in window.notice.text() and cal.anchors.rowCount() == 1
+        window.files.save.click()
+        assert Project.load(project.path).anchors == (Anchor(5587, 12.345),)
+        window.tabs.setCurrentIndex(0)
+        wait_until(lambda: window.preview_worker is None)
+        assert PreviewAudio.latest.closed
+    finally:
+        window.dirty = False
+        window.close()
+        wait_until(lambda: window.preview_worker is None)
+
+
 def test_offline_connection_disables_trueview_once_and_handles_rejection_on_reconnect(qt, tmp_path):
     audio = tmp_path / "voice.wav"
     audio.touch()
@@ -393,6 +451,144 @@ def test_offline_connection_disables_trueview_once_and_handles_rejection_on_reco
             window.close()
 
 
+def test_resume_remembers_each_project_and_loads_the_demo_before_seeking(qt, tmp_path):
+    audio = tmp_path / "voice.wav"
+    audio.touch()
+    project = Project(tmp_path / "first.teamvoice.json", "sample.dem", audio, 64)
+    other = replace(project, path=tmp_path / "second.teamvoice.json")
+    project.save(create=True)
+    other.save(create=True)
+    requests = [[], []]
+
+    def handler(peer, stream, index):
+        tick = None
+        for packet in stream:
+            command = packet.decode("ascii").strip()
+            if command.startswith("echo "):
+                echo(peer, command)
+                continue
+            requests[index].append(command)
+            line = None
+            if command == "cl_demo_predict":
+                line = "cl_demo_predict = 0"
+            elif command == "playdemo sample.dem":
+                tick = 6200 if index == 0 else 256
+                line = "Playing demo from sample.dem"
+            elif command == "demo_marktick":
+                line = (f"Marked tick {tick} in 'sample.dem'" if tick is not None
+                        else "Error - Not currently playing back a demo.")
+            elif command == "demo_info":
+                line = "Demo contents for sample.dem:\nplayback_ticks: 64000\nDemoFileInfo: playback_time: 1000"
+            elif command.startswith("demo_gototick "):
+                tick = int(command.split()[1])
+                line = f"Demo Skipping: skipping to demo tick {tick}"
+            if line:
+                peer.sendall((line + "\n").encode("ascii"))
+
+    def open_window(path):
+        settings = QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat)
+        window = ReviewWindow(initial_path=path, logs=tmp_path / "logs", offline=True, settings=settings)
+        window.worker_class = FixtureThread
+        window.files.port.setValue(console.port)
+        window.show()
+        window.files.connect.click()
+        wait_until(lambda: window.snapshot.connection == 1)
+        return window
+
+    with MockConsole(handler, connections=2) as console:
+        first = open_window(project.path)
+        try:
+            assert first.resume_tick is None
+            assert first.replay.resume_review.isVisible() and not first.replay.resume_review.isEnabled()
+            assert first.replay.resume_position.text() == "暂无续播记录"
+            first.files.open_demo.click()
+            wait_until(lambda: first.observed_tick == 6200)
+            on_disk = QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat)
+            assert on_disk.value(first._resume_setting(), -1, type=int) == 6200
+            assert first.replay.resume_position.text() == "已记录 Tick 6,200"
+        finally:
+            first.close()
+            wait_until(lambda: first.worker is None)
+
+        settings = QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat)
+        second = ReviewWindow(initial_path=other.path, settings=settings)
+        try:
+            assert second.resume_tick is None
+        finally:
+            second.close()
+
+        reopened = open_window(project.path)
+        try:
+            assert reopened.resume_tick == 6200
+            assert reopened.replay.resume_review.isEnabled()
+            assert not any(command.startswith("playdemo ") for command in requests[1])
+            reopened.replay.resume_review.click()
+            wait_until(lambda: "demo_gototick 6200" in requests[1])
+            assert requests[1].index("playdemo sample.dem") < requests[1].index("demo_gototick 6200")
+            wait_until(lambda: reopened.snapshot.tick == 6200)
+        finally:
+            reopened.close()
+            wait_until(lambda: reopened.worker is None)
+
+
+@pytest.mark.parametrize("move_demo,move_audio", [(True, True), (True, False), (False, True)])
+def test_open_project_relocates_missing_media_and_keeps_calibration(qt, tmp_path, monkeypatch, move_demo, move_audio):
+    demo = tmp_path / "match.dem"
+    audio = tmp_path / "voice.wav"
+    demo.touch()
+    audio.touch()
+    project = Project(tmp_path / "review.teamvoice.json", str(demo), audio, 64, 125,
+                      (Anchor(200, 3),), ((400, 550),), (64, 800))
+    project.save(create=True)
+    settings = QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat)
+    window = ReviewWindow(settings=settings)
+    settings.setValue(window._resume_setting(project), 6200)
+    folder = tmp_path / "moved"
+    folder.mkdir()
+    new_demo = demo.rename(folder / demo.name) if move_demo else demo
+    new_audio = audio.rename(folder / audio.name) if move_audio else audio
+    selections = [path for moved, path in ((move_demo, new_demo), (move_audio, new_audio)) if moved]
+    titles = []
+
+    def choose(*args):
+        titles.append(args[1])
+        return str(selections.pop(0)), ""
+
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", choose)
+    try:
+        window._load_project(project.path)
+        assert len(titles) == int(move_demo) + int(move_audio) and not selections
+        assert all("同一份文件" in title for title in titles)
+        repaired = replace(project, demo=str(new_demo), audio=new_audio)
+        assert window.project == Project.load(project.path) == repaired
+        assert window.resume_tick == 6200
+        assert settings.value(window._resume_setting(repaired), -1, type=int) == 6200
+        assert not window.dirty
+    finally:
+        window.close()
+
+
+def test_canceling_missing_audio_after_choosing_demo_leaves_project_file_intact(qt, tmp_path, monkeypatch):
+    project = Project(tmp_path / "review.teamvoice.json", str(tmp_path / "old.dem"),
+                      tmp_path / "old.wav", 64, anchors=(Anchor(200, 3),))
+    project.save(create=True)
+    original = project.path.read_bytes()
+    demo = tmp_path / "found.dem"
+    demo.touch()
+    choices = iter([(str(demo), ""), ("", "")])
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", lambda *args: next(choices))
+    settings = QSettings(str(tmp_path / "prefs.ini"), QSettings.Format.IniFormat)
+    window = ReviewWindow(settings=settings)
+    settings.setValue(window._resume_setting(project), 6200)
+    try:
+        window._load_project(project.path)
+        assert window.project is None
+        assert project.path.read_bytes() == original
+        assert settings.value(window._resume_setting(project), -1, type=int) == 6200
+    finally:
+        window.close()
+
+
 def test_desktop_opens_pauses_seeks_edits_and_disconnects(qt, tmp_path, monkeypatch):
     demo = tmp_path / "回放 文件.dem"
     recording = tmp_path / "队伍语音.wav"
@@ -405,6 +601,7 @@ def test_desktop_opens_pauses_seeks_edits_and_disconnects(qt, tmp_path, monkeypa
     monkeypatch.setattr(FixtureThread, "foreground_check", staticmethod(lambda: focus))
     commands = []
     display_values = {"spec_show_xray": 1, "sv_showimpacts": 0, "sv_grenade_trajectory_time_spectator": 0,
+                      FLASH_OPACITY_SETTING: 0.6,
                       "snd_mute_losefocus": 1, "cl_demo_predict": 1}
     rejected_settings = set()
 
@@ -452,7 +649,7 @@ def test_desktop_opens_pauses_seeks_edits_and_disconnects(qt, tmp_path, monkeypa
                 if setting in rejected_settings:
                     line = f"Can't change replicated ConVar {setting}"
                 else:
-                    display_values[setting] = int(command.split()[1])
+                    display_values[setting] = float(command.split()[1])
             if line:
                 peer.sendall((line + "\n").encode("utf-8"))
 
@@ -464,7 +661,9 @@ def test_desktop_opens_pauses_seeks_edits_and_disconnects(qt, tmp_path, monkeypa
         try:
             assert window.project == project
             xray, impacts, trails = window.replay.display_toggles.values()
+            flash = window.replay.flash_opacity
             assert all(not toggle.isEnabled() for toggle in (xray, impacts, trails))
+            assert not flash.isEnabled()
             window.files.connect.click()
             wait_until(lambda: window.snapshot.connection == 1)
             assert display_values["cl_demo_predict"] == 0
@@ -495,7 +694,29 @@ def test_desktop_opens_pauses_seeks_edits_and_disconnects(qt, tmp_path, monkeypa
             mute_changes = [entry[1] for entry in DesktopAudio.latest.commands if entry[0] == "background_mute"]
             assert mute_changes == [False, True, False]
 
-            wait_until(lambda: len(window.snapshot.display_options) == 3)
+            wait_until(lambda: flash.isEnabled())
+            assert (flash.minimum(), flash.maximum(), flash.value()) == (0, 100, 60)
+            flash.setSliderDown(True)
+            flash.setSliderPosition(50)
+            assert window.replay.flash_value.text() == "50%"
+            assert not any(command.startswith(f"{FLASH_OPACITY_SETTING} ") for command in commands)
+            flash.setSliderDown(False)
+            wait_until(lambda: window.snapshot.display_options[FLASH_OPACITY_SETTING] == 0.5 and flash.isEnabled())
+            assert commands.count(f"{FLASH_OPACITY_SETTING} 0.5") == 1
+            flash.setSliderDown(True)
+            flash.setSliderPosition(5)
+            assert flash.sliderPosition() == 20 and window.replay.flash_value.text() == "20%"
+            flash.setSliderDown(False)
+            wait_until(lambda: window.snapshot.display_options[FLASH_OPACITY_SETTING] == 0.2 and flash.isEnabled())
+            assert commands.count(f"{FLASH_OPACITY_SETTING} 0.2") == 1
+            flash.setValue(100)
+            wait_until(lambda: window.snapshot.display_options[FLASH_OPACITY_SETTING] == 1 and flash.isEnabled())
+            assert commands.count(f"{FLASH_OPACITY_SETTING} 1") == 1
+            rejected_settings.add(FLASH_OPACITY_SETTING)
+            flash.setValue(20)
+            wait_until(lambda: "Can't change replicated ConVar" in window.notice.text() and flash.isEnabled())
+            assert flash.value() == 100
+
             assert xray.checkState() == Qt.CheckState.Checked
             assert impacts.checkState() == trails.checkState() == Qt.CheckState.Unchecked
             xray.click()
@@ -539,6 +760,18 @@ def test_desktop_opens_pauses_seeks_edits_and_disconnects(qt, tmp_path, monkeypa
             wait_until(lambda: "demo_timescale 0.5" in commands and window.snapshot.speed == .5)
             window.replay.volume.setValue(42)
             wait_until(lambda: ("volume", 42) in DesktopAudio.latest.commands)
+
+            window.preview_class = FixturePreview
+            window.tabs.setCurrentIndex(2)
+            window.calibration.preview_audio.click()
+            wait_until(lambda: window.snapshot.preview_muted and window.snapshot.mode == "paused"
+                       and window.calibration.preview_play.isEnabled())
+            assert not window.snapshot.background_muted
+            window.calibration.preview_play.click()
+            wait_until(lambda: window.preview_snapshot.playing)
+            window.tabs.setCurrentIndex(0)
+            wait_until(lambda: window.preview_worker is None and not window.snapshot.preview_muted)
+            assert PreviewAudio.latest.closed
 
             window.replay.offset_up.click()
             assert window.project.offset_ms == 25

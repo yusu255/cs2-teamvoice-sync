@@ -13,7 +13,7 @@ from PySide6.QtCore import QThread, Signal
 from probe import RunLog
 from src.audio.prepare import playable_audio
 from src.audio.vlc_player import AudioError, VlcPlayer
-from src.connection.netcon import DEMO_DISPLAY_ON_VALUES, message_text
+from src.connection.netcon import DEMO_DISPLAY_SETTINGS, FLASH_OPACITY_SETTING, message_text
 from src.sync.controller import Synchronizer
 from src.sync.session import SyncSession, sync_settings
 from src.ui.foreground import ReviewFocus, review_focus
@@ -37,9 +37,10 @@ class Snapshot:
     player_audio: Optional[float] = None
     error_ms: Optional[float] = None
     audio_duration: Optional[float] = None
-    display_options: dict[str, Optional[bool]] = field(default_factory=dict)
+    display_options: dict[str, Optional[float]] = field(default_factory=dict)
     background_muted: bool = False
     fullscreen_review: bool = False
+    preview_muted: bool = False
 
 
 class DesktopSession(SyncSession):
@@ -50,6 +51,7 @@ class DesktopSession(SyncSession):
         self.readout = {}
         self.display_options = {}
         self.background_muted = None
+        self.preview_muted = False
         self.fullscreen_review = False
         self.game_audio_override = False
         self.game_mute_restore_pending = False
@@ -78,6 +80,7 @@ class DesktopSession(SyncSession):
             display_options=self.display_options.copy(),
             background_muted=self.background_muted is True,
             fullscreen_review=self.fullscreen_review,
+            preview_muted=self.preview_muted,
         ))
 
     def connect(self):
@@ -105,10 +108,9 @@ class DesktopSession(SyncSession):
         super().poll()
         if self.latest is not None:
             # Read one setting per poll when a Demo becomes available.
-            name = next((name for name in DEMO_DISPLAY_ON_VALUES if name not in self.display_options), None)
+            name = next((name for name in DEMO_DISPLAY_SETTINGS if name not in self.display_options), None)
             if name is not None:
-                value = self._read_console_value(name)
-                self.display_options[name] = None if value is None else bool(value)
+                self.display_options[name] = self._read_console_value(name)
         self.publish()
 
     def _reset_demo(self, now, reason):
@@ -167,10 +169,13 @@ class DesktopSession(SyncSession):
         )
         changed = fullscreen != self.fullscreen_review
         self.fullscreen_review = fullscreen
-        if muted != self.background_muted:
-            self.sync.audio.set_background_muted(muted)
+        preview_muted = self.worker.preview_active.is_set()
+        if (muted, preview_muted) != (self.background_muted, self.preview_muted):
+            self.sync.audio.set_background_muted(muted or preview_muted)
+            if muted != self.background_muted:
+                self.log.event("audio_focus", background_muted=muted)
             self.background_muted = muted
-            self.log.event("audio_focus", background_muted=muted)
+            self.preview_muted = preview_muted
             changed = True
         if changed:
             self.publish()
@@ -190,6 +195,8 @@ class DesktopSession(SyncSession):
         elif kind == "volume":
             self.sync.audio.set_volume(value)
         self.publish()
+        if kind == "command" and value.startswith(f"{FLASH_OPACITY_SETTING} "):
+            self.worker.flash_finished.emit()
         return True
 
     def _game_command(self, command, connection):
@@ -197,7 +204,7 @@ class DesktopSession(SyncSession):
             self.worker.notice.emit("连接已变化，本次控制请求已丢弃。")
             return
         setting, _, value = command.partition(" ")
-        is_display_change = setting in DEMO_DISPLAY_ON_VALUES and bool(value)
+        is_display_change = setting in DEMO_DISPLAY_SETTINGS and bool(value)
         if is_display_change and (
             self.latest is None or time.perf_counter() - self.latest.at > Synchronizer.MAX_SAMPLE_AGE
         ):
@@ -219,11 +226,12 @@ class DesktopSession(SyncSession):
             self.worker.notice.emit("已请求打开 Demo，等待游戏返回播放 Tick。")
         elif is_display_change:
             actual = self._read_console_value(setting)
-            requested = int(value)
-            self.display_options[setting] = bool(requested if actual is None else actual)
+            requested = float(value)
+            self.display_options[setting] = (requested if actual is None and setting != FLASH_OPACITY_SETTING
+                                             else actual)
             if actual is None:
                 self.worker.notice.emit(f"已发送 {command}，请在游戏画面中确认。")
-            elif actual != requested:
+            elif abs(actual - requested) > 0.00001:
                 self.worker.notice.emit(f"CS2 当前值为 {actual:g}，未应用 {command}。")
 
 
@@ -232,6 +240,7 @@ class SessionThread(QThread):
     notice = Signal(str)
     failure = Signal(str)
     log_path = Signal(str)
+    flash_finished = Signal()
 
     player_class = VlcPlayer
     session_class = DesktopSession
@@ -246,6 +255,7 @@ class SessionThread(QThread):
         self.log_dir = Path(log_dir)
         self.inbox = Queue(maxsize=32)
         self.cancelled = Event()
+        self.preview_active = Event()
 
     def submit(self, kind, value, connection=None):
         if not self.cancelled.is_set():

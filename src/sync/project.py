@@ -18,9 +18,10 @@ def demo_name(value):
     return PureWindowsPath(value.strip().replace("/", "\\")).name.casefold()
 
 
-def local_audio(value):
-    path = Path(value).expanduser().resolve(strict=True)
-    if str(path).startswith("\\\\") or not path.is_file() or path.suffix.casefold() not in AUDIO_SUFFIXES:
+def local_audio(value, *, missing_ok=False):
+    path = Path(value).expanduser().resolve(strict=not missing_ok)
+    if (str(path).startswith("\\\\") or path.suffix.casefold() not in AUDIO_SUFFIXES
+            or (not path.is_file() and (not missing_ok or path.exists()))):
         raise ValueError("audio must be a local WAV, MP3, or FLAC file")
     return path
 
@@ -102,13 +103,14 @@ class Project:
                 temporary.unlink()
 
     @classmethod
-    def load(cls, path):
+    def load(cls, path, *, allow_missing_audio=False):
         path = Path(path).resolve()
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(data, dict) or data.get("schema") != 1 or data.keys() - FIELDS:
             raise ValueError("invalid sync project schema")
         try:
-            return cls(path, data["demo"], local_audio(path.parent / data["audio"]),
+            audio = local_audio(path.parent / data["audio"], missing_ok=allow_missing_audio)
+            return cls(path, data["demo"], audio,
                        data.get("tick_rate"), data.get("offset_ms", 0.0),
                        tuple(Anchor(**anchor) for anchor in data.get("anchors", [])),
                        tuple(tuple(pair) for pair in data.get("gaps", [])),
