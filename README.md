@@ -8,6 +8,16 @@ Windows 本地复盘项目。最终由 CS2 原生 Demo 播放器负责第一人�
 
 第三阶段已实现中文窄栏桌面窗口。本机可双击 start-teamvoice.cmd，也可运行 teamvoice_gui.py。连接、打开测试项目和本地实测步骤见[桌面使用指南](docs/phase3-gui.md)。
 
+## 最新源码更新
+
+- **新版界面**。复盘、项目和校准页采用统一的深色卡片、青绿色控件和耳机准星标识。
+- **Demo 闪白透明度**。在「复盘 → 叠加显示」读取并调整 CS2 的观战闪白设置，支持 20%–100%。
+- **内置录音试听与一键建锚点**。在「校准」页试听 WAV、MP3 或 FLAC，找到同步位置后用当前录音时间和 Demo Tick 添加锚点。
+- **继续上次复盘**。按项目记住上次看到的 Tick。连接 CS2 后点「继续上次复盘」，软件会打开对应的 Demo 并跳回记录位置。
+- **素材重新定位**。打开项目时遇到缺失的 Demo 或录音，可以重新选择同一份素材，保留已有回合、锚点和续播位置。
+
+这些更新已合入 `main`，可通过 `start-teamvoice.cmd` 启动源码版体验。Windows 便携测试版当前为 [v0.1.0](../../releases/tag/v0.1.0)。
+
 ## Windows 便携版
 
 在 GitHub Releases 下载 Windows x64 ZIP，完整解压后双击 `TeamVoice Sync.exe`。保留同目录下的 `_internal` 文件夹。便携版包含运行所需的 Python、Qt、LibVLC 和 FFmpeg。
