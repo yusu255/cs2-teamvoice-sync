@@ -16,7 +16,7 @@ Windows 本地复盘项目。最终由 CS2 原生 Demo 播放器负责第一人�
 - **继续上次复盘**。按项目记住上次看到的 Tick。连接 CS2 后点「继续上次复盘」，软件会打开对应的 Demo 并跳回记录位置。
 - **素材重新定位**。打开项目时遇到缺失的 Demo 或录音，可以重新选择同一份素材，保留已有回合、锚点和续播位置。
 
-这些更新已合入 `main`，可通过 `start-teamvoice.cmd` 启动源码版体验。Windows 便携测试版当前为 [v0.1.0](../../releases/tag/v0.1.0)。
+这些更新已合入 `main`，可通过 `start-teamvoice.cmd` 启动源码版体验。Windows 便携测试版当前为 [v0.2.0](https://github.com/yusu255/cs2-teamvoice-sync/releases/tag/v0.2.0)。
 
 ## Windows 便携版
 
